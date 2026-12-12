@@ -44,7 +44,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 	"kdex.dev/crds/configuration"
@@ -102,6 +101,10 @@ type KDexInternalHostReconciler struct {
 	// see writeStatusIfChanged (#327).
 	statusWrites lastStatusWrites[kdexv1alpha1.KDexObjectStatus]
 
+	// conflicts counts each host's consecutive reconciles that ended on a
+	// conflict; see transientRequeue (#327).
+	conflicts conflictStreaks
+
 	// warmup tracks this process's wait for the host handler to warm up
 	// before the host first loads; see warmupRequeue (#325).
 	warmup struct {
@@ -149,11 +152,22 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// writing an owned object, or package versions still converging), so
 	// the host keeps the status it had. See fail below and
 	// kdex-tech/host-manager#327.
-	var transient transientRequeue
+	transient := r.conflicts.transient(log, "KDexInternalHost", req.NamespacedName, r.clock())
 
 	// Defer status update
 	defer func() {
+		transient.settle(err)
 		if transient.keepStatus {
+			// The host keeps the status as read, ObservedGeneration
+			// included: this pass did not reconcile the current
+			// generation, and a streak of conflicts that never lets it
+			// escalates (see transientRequeue.onConflict). The handler
+			// took a Progressing copy at SetHost, if this pass got that
+			// far: give it the kept status, which readiness and the
+			// checksum key off (#325, #327).
+			if hostSet {
+				r.HostHandler.SetStatus(observedStatus)
+			}
 			log.V(2).Info("transient state; keeping the status as read", "res", res)
 			return
 		}
@@ -187,14 +201,16 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	// fail ends the reconcile on err. An optimistic-lock conflict writing an
 	// owned object is not a fault: it requeues within a second and the host
-	// keeps its status. Anything else marks the host Degraded and is returned
-	// for controller-runtime to retry. See kdex-tech/host-manager#327.
+	// keeps its status, until the conflicts persist (see onConflict).
+	// Anything else marks the host Degraded and is returned for
+	// controller-runtime to retry. See kdex-tech/host-manager#327.
 	fail := func(err error) (ctrl.Result, error) {
-		if res, ok := transient.onConflict(err); ok {
+		res, ok, failErr := transient.onConflict(err)
+		if ok {
 			log.V(1).Info("conflict writing an owned object; requeueing", "after", res.RequeueAfter, "err", err.Error())
 			return res, nil
 		}
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return ctrl.Result{}, r.returnDegraged(&internalHost, failErr)
 	}
 
 	backendRefs := []kdexv1alpha1.KDexObjectReference{}
@@ -1756,139 +1772,138 @@ func (r *KDexInternalHostReconciler) createOrUpdateBackendDeployment(
 	// A conflict means the informer cache had not yet seen the Deployment's
 	// latest resourceVersion: the Deployment controller writes it too, and on
 	// rsi-dev the packages Deployment's update conflicted while it rolled.
-	// Retry in place against a fresh read; a conflict that outlasts the
-	// retries is the caller's to requeue. See kdex-tech/host-manager#327.
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		deployment = &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: internalHost.Namespace}}
-		_, err := ctrl.CreateOrUpdate(ctx, r.Client, deployment, func() error {
-			// Object-level annotations + labels: set from host on first create only.
-			// These are owner-side metadata; chart template changes don't carry them.
-			if deployment.CreationTimestamp.IsZero() {
-				deployment.Annotations = make(map[string]string)
-				maps.Copy(deployment.Annotations, internalHost.Annotations)
-				deployment.Labels = make(map[string]string)
-				maps.Copy(deployment.Labels, internalHost.Labels)
+	// There is no in-place retry: CreateOrUpdate reads the same informer
+	// cache, which serves the same stale object for the ~40 ms a retry
+	// would last. The caller requeues it (see fail in Reconcile), and the
+	// next pass reads a cache that has caught up. See
+	// kdex-tech/host-manager#327.
+	_, err := ctrl.CreateOrUpdate(ctx, r.Client, deployment, func() error {
+		// Object-level annotations + labels: set from host on first create only.
+		// These are owner-side metadata; chart template changes don't carry them.
+		if deployment.CreationTimestamp.IsZero() {
+			deployment.Annotations = make(map[string]string)
+			maps.Copy(deployment.Annotations, internalHost.Annotations)
+			deployment.Labels = make(map[string]string)
+			maps.Copy(deployment.Labels, internalHost.Labels)
 
-				deployment.Labels["kdex.dev/type"] = internal.BACKEND
-				deployment.Labels["kdex.dev/backend"] = resolvedBackend.Name
-				deployment.Labels["kdex.dev/host"] = internalHost.Name
-				deployment.Labels["kdex.dev/kind"] = resolvedBackend.Kind
+			deployment.Labels["kdex.dev/type"] = internal.BACKEND
+			deployment.Labels["kdex.dev/backend"] = resolvedBackend.Name
+			deployment.Labels["kdex.dev/host"] = internalHost.Name
+			deployment.Labels["kdex.dev/kind"] = resolvedBackend.Kind
+		}
+
+		// Always rebuild Spec from the memoized backend template so chart
+		// template changes (securityContext, ports, volumes, etc.)
+		// propagate to existing Deployments. Selector is immutable
+		// post-create — preserve the existing one verbatim. Per-reconcile
+		// overrides apply below on top of the fresh template.
+		// See kdex-tech/host-manager#17.
+		existingSelector := deployment.Spec.Selector
+		deployment.Spec = *r.getMemoizedBackendDeployment().DeepCopy()
+		if existingSelector != nil {
+			deployment.Spec.Selector = existingSelector
+		} else {
+			if deployment.Spec.Selector == nil {
+				deployment.Spec.Selector = &metav1.LabelSelector{}
 			}
-
-			// Always rebuild Spec from the memoized backend template so chart
-			// template changes (securityContext, ports, volumes, etc.)
-			// propagate to existing Deployments. Selector is immutable
-			// post-create — preserve the existing one verbatim. Per-reconcile
-			// overrides apply below on top of the fresh template.
-			// See kdex-tech/host-manager#17.
-			existingSelector := deployment.Spec.Selector
-			deployment.Spec = *r.getMemoizedBackendDeployment().DeepCopy()
-			if existingSelector != nil {
-				deployment.Spec.Selector = existingSelector
-			} else {
-				if deployment.Spec.Selector == nil {
-					deployment.Spec.Selector = &metav1.LabelSelector{}
-				}
-				if deployment.Spec.Selector.MatchLabels == nil {
-					deployment.Spec.Selector.MatchLabels = map[string]string{}
-				}
-				deployment.Spec.Selector.MatchLabels["kdex.dev/type"] = internal.BACKEND
-				deployment.Spec.Selector.MatchLabels["kdex.dev/backend"] = resolvedBackend.Name
-				deployment.Spec.Selector.MatchLabels["kdex.dev/host"] = internalHost.Name
-				deployment.Spec.Selector.MatchLabels["kdex.dev/kind"] = resolvedBackend.Kind
+			if deployment.Spec.Selector.MatchLabels == nil {
+				deployment.Spec.Selector.MatchLabels = map[string]string{}
 			}
+			deployment.Spec.Selector.MatchLabels["kdex.dev/type"] = internal.BACKEND
+			deployment.Spec.Selector.MatchLabels["kdex.dev/backend"] = resolvedBackend.Name
+			deployment.Spec.Selector.MatchLabels["kdex.dev/host"] = internalHost.Name
+			deployment.Spec.Selector.MatchLabels["kdex.dev/kind"] = resolvedBackend.Kind
+		}
 
-			// Pod-template labels must match the selector. Idempotent to set
-			// every reconcile — the selector labels themselves never change
-			// post-create even though the Selector is preserved above.
-			if deployment.Spec.Template.Labels == nil {
-				deployment.Spec.Template.Labels = map[string]string{}
-			}
-			deployment.Spec.Template.Labels["kdex.dev/type"] = internal.BACKEND
-			deployment.Spec.Template.Labels["kdex.dev/backend"] = resolvedBackend.Name
-			deployment.Spec.Template.Labels["kdex.dev/host"] = internalHost.Name
-			deployment.Spec.Template.Labels["kdex.dev/kind"] = resolvedBackend.Kind
+		// Pod-template labels must match the selector. Idempotent to set
+		// every reconcile — the selector labels themselves never change
+		// post-create even though the Selector is preserved above.
+		if deployment.Spec.Template.Labels == nil {
+			deployment.Spec.Template.Labels = map[string]string{}
+		}
+		deployment.Spec.Template.Labels["kdex.dev/type"] = internal.BACKEND
+		deployment.Spec.Template.Labels["kdex.dev/backend"] = resolvedBackend.Name
+		deployment.Spec.Template.Labels["kdex.dev/host"] = internalHost.Name
+		deployment.Spec.Template.Labels["kdex.dev/kind"] = resolvedBackend.Kind
 
-			deployment.Spec.Template.Spec.Containers[0].Name = "backend"
+		deployment.Spec.Template.Spec.Containers[0].Name = "backend"
 
-			// A backend serves static assets; it never calls the API server.
-			deployment.Spec.Template.Spec.AutomountServiceAccountToken = ptr.To(false)
+		// A backend serves static assets; it never calls the API server.
+		deployment.Spec.Template.Spec.AutomountServiceAccountToken = ptr.To(false)
 
-			// Rebuild env, imagePullSecrets, volumes, and volumeMounts from scratch
-			// each reconcile so removals in the desired spec propagate to the live
-			// Deployment and so per-reconcile entries can't accumulate. Start from
-			// the memoized template defaults (POD_NAME/POD_NAMESPACE/POD_IP env,
-			// the scratch volume + mount) so those baseline entries are preserved.
-			defaultSpec := r.getMemoizedBackendDeployment().DeepCopy().Template.Spec
+		// Rebuild env, imagePullSecrets, volumes, and volumeMounts from scratch
+		// each reconcile so removals in the desired spec propagate to the live
+		// Deployment and so per-reconcile entries can't accumulate. Start from
+		// the memoized template defaults (POD_NAME/POD_NAMESPACE/POD_IP env,
+		// the scratch volume + mount) so those baseline entries are preserved.
+		defaultSpec := r.getMemoizedBackendDeployment().DeepCopy().Template.Spec
 
-			var defaultContainerEnv []corev1.EnvVar
-			var defaultContainerMounts []corev1.VolumeMount
-			if len(defaultSpec.Containers) > 0 {
-				defaultContainerEnv = defaultSpec.Containers[0].Env
-				defaultContainerMounts = defaultSpec.Containers[0].VolumeMounts
-			}
+		var defaultContainerEnv []corev1.EnvVar
+		var defaultContainerMounts []corev1.VolumeMount
+		if len(defaultSpec.Containers) > 0 {
+			defaultContainerEnv = defaultSpec.Containers[0].Env
+			defaultContainerMounts = defaultSpec.Containers[0].VolumeMounts
+		}
 
-			env := append([]corev1.EnvVar{}, defaultContainerEnv...)
-			env = append(env, resolvedBackend.Backend.Env...)
-			env = append(env, corev1.EnvVar{
-				Name:  "PATH_PREFIX",
-				Value: resolvedBackend.Backend.IngressPath,
-			})
-			deployment.Spec.Template.Spec.Containers[0].Env = env
-
-			dockerSecrets := secrets.Filter(func(s corev1.Secret) bool { return s.Type == corev1.SecretTypeDockerConfigJson })
-			imagePullSecretRefs := make([]corev1.LocalObjectReference, 0, len(dockerSecrets))
-			for _, sec := range dockerSecrets {
-				imagePullSecretRefs = append(imagePullSecretRefs, corev1.LocalObjectReference{Name: sec.Name})
-			}
-			deployment.Spec.Template.Spec.ImagePullSecrets = imagePullSecretRefs
-
-			if resolvedBackend.Backend.Replicas != nil {
-				deployment.Spec.Replicas = resolvedBackend.Backend.Replicas
-			}
-
-			// Size() is nil-safe on the generated pointer receiver, so a > 0
-			// result already implies Resources is set.
-			if resolvedBackend.Backend.Resources.Size() > 0 {
-				deployment.Spec.Template.Spec.Containers[0].Resources = *resolvedBackend.Backend.Resources
-			}
-
-			if resolvedBackend.Backend.ServerImage != "" {
-				deployment.Spec.Template.Spec.Containers[0].Image = resolvedBackend.Backend.ServerImage
-			} else {
-				deployment.Spec.Template.Spec.Containers[0].Image = r.Configuration.BackendDefault.ServerImage
-			}
-
-			if resolvedBackend.Backend.ServerImagePullPolicy != "" {
-				deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy = resolvedBackend.Backend.ServerImagePullPolicy
-			} else {
-				deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy = r.Configuration.BackendDefault.ServerImagePullPolicy
-			}
-
-			volumes := append([]corev1.Volume{}, defaultSpec.Volumes...)
-			volumeMounts := append([]corev1.VolumeMount{}, defaultContainerMounts...)
-			if resolvedBackend.Backend.StaticImage != "" {
-				volumes = append(volumes, corev1.Volume{
-					Name: internal.OCI_IMAGE,
-					VolumeSource: corev1.VolumeSource{
-						Image: &corev1.ImageVolumeSource{
-							Reference:  resolvedBackend.Backend.StaticImage,
-							PullPolicy: resolvedBackend.Backend.StaticImagePullPolicy,
-						},
-					},
-				})
-				volumeMounts = append(volumeMounts, corev1.VolumeMount{
-					Name:      internal.OCI_IMAGE,
-					MountPath: "/public",
-					ReadOnly:  true,
-				})
-			}
-			deployment.Spec.Template.Spec.Volumes = volumes
-			deployment.Spec.Template.Spec.Containers[0].VolumeMounts = volumeMounts
-
-			return ctrl.SetControllerReference(internalHost, deployment, r.Scheme)
+		env := append([]corev1.EnvVar{}, defaultContainerEnv...)
+		env = append(env, resolvedBackend.Backend.Env...)
+		env = append(env, corev1.EnvVar{
+			Name:  "PATH_PREFIX",
+			Value: resolvedBackend.Backend.IngressPath,
 		})
-		return err
+		deployment.Spec.Template.Spec.Containers[0].Env = env
+
+		dockerSecrets := secrets.Filter(func(s corev1.Secret) bool { return s.Type == corev1.SecretTypeDockerConfigJson })
+		imagePullSecretRefs := make([]corev1.LocalObjectReference, 0, len(dockerSecrets))
+		for _, sec := range dockerSecrets {
+			imagePullSecretRefs = append(imagePullSecretRefs, corev1.LocalObjectReference{Name: sec.Name})
+		}
+		deployment.Spec.Template.Spec.ImagePullSecrets = imagePullSecretRefs
+
+		if resolvedBackend.Backend.Replicas != nil {
+			deployment.Spec.Replicas = resolvedBackend.Backend.Replicas
+		}
+
+		// Size() is nil-safe on the generated pointer receiver, so a > 0
+		// result already implies Resources is set.
+		if resolvedBackend.Backend.Resources.Size() > 0 {
+			deployment.Spec.Template.Spec.Containers[0].Resources = *resolvedBackend.Backend.Resources
+		}
+
+		if resolvedBackend.Backend.ServerImage != "" {
+			deployment.Spec.Template.Spec.Containers[0].Image = resolvedBackend.Backend.ServerImage
+		} else {
+			deployment.Spec.Template.Spec.Containers[0].Image = r.Configuration.BackendDefault.ServerImage
+		}
+
+		if resolvedBackend.Backend.ServerImagePullPolicy != "" {
+			deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy = resolvedBackend.Backend.ServerImagePullPolicy
+		} else {
+			deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy = r.Configuration.BackendDefault.ServerImagePullPolicy
+		}
+
+		volumes := append([]corev1.Volume{}, defaultSpec.Volumes...)
+		volumeMounts := append([]corev1.VolumeMount{}, defaultContainerMounts...)
+		if resolvedBackend.Backend.StaticImage != "" {
+			volumes = append(volumes, corev1.Volume{
+				Name: internal.OCI_IMAGE,
+				VolumeSource: corev1.VolumeSource{
+					Image: &corev1.ImageVolumeSource{
+						Reference:  resolvedBackend.Backend.StaticImage,
+						PullPolicy: resolvedBackend.Backend.StaticImagePullPolicy,
+					},
+				},
+			})
+			volumeMounts = append(volumeMounts, corev1.VolumeMount{
+				Name:      internal.OCI_IMAGE,
+				MountPath: "/public",
+				ReadOnly:  true,
+			})
+		}
+		deployment.Spec.Template.Spec.Volumes = volumes
+		deployment.Spec.Template.Spec.Containers[0].VolumeMounts = volumeMounts
+
+		return ctrl.SetControllerReference(internalHost, deployment, r.Scheme)
 	})
 
 	// The caller reports err (see fail in Reconcile).

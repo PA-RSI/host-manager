@@ -102,6 +102,10 @@ type KDexFunctionReconciler struct {
 	// statusWrites is the last status this reconciler wrote to each
 	// function; see writeStatusIfChanged (#327).
 	statusWrites lastStatusWrites[kdexv1alpha1.KDexFunctionStatus]
+
+	// conflicts counts each function's consecutive reconciles that ended on
+	// a conflict; see transientRequeue (#327).
+	conflicts conflictStreaks
 }
 
 type handlerContext struct {
@@ -162,10 +166,11 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	// transient: a handler hit a conflict writing an owned object, so the
 	// function keeps the status it had. See failOwnedWrite (#327).
-	transient := &transientRequeue{}
+	transient := r.conflicts.transient(log, "KDexFunction", req.NamespacedName, time.Now())
 
 	// Defer status update
 	defer func() {
+		transient.settle(err)
 		if transient.keepStatus {
 			log.V(2).Info("transient state; keeping the status as read", "res", res)
 			return
@@ -1536,15 +1541,16 @@ func (r *KDexFunctionReconciler) handleSourceAvailable(hc handlerContext) (ctrl.
 // failOwnedWrite ends a handler on err from writing an owned object (the
 // deployer Job, the host's observer CronJob). An optimistic-lock conflict is
 // ordinary concurrency: it requeues within a second, is not returned as an
-// error, and the function keeps its status. Anything else marks the function
-// Degraded and is returned. See transientRequeue and
-// kdex-tech/host-manager#327.
+// error, and the function keeps its status, until the conflicts persist.
+// Anything else marks the function Degraded and is returned. See
+// transientRequeue and kdex-tech/host-manager#327.
 func (r *KDexFunctionReconciler) failOwnedWrite(hc handlerContext, err error) (ctrl.Result, error) {
 	transient := hc.transient
 	if transient == nil {
 		transient = &transientRequeue{}
 	}
-	if res, ok := transient.onConflict(err); ok {
+	res, ok, failErr := transient.onConflict(err)
+	if ok {
 		logf.FromContext(hc.ctx).V(1).Info("conflict writing an owned object; requeueing", "after", res.RequeueAfter, "err", err.Error())
 		return res, nil
 	}
@@ -1556,9 +1562,9 @@ func (r *KDexFunctionReconciler) failOwnedWrite(hc handlerContext, err error) (c
 			Ready:       metav1.ConditionFalse,
 		},
 		kdexv1alpha1.ConditionReasonReconcileError,
-		err.Error(),
+		failErr.Error(),
 	)
-	return ctrl.Result{}, err
+	return ctrl.Result{}, failErr
 }
 
 // refuseReservedServiceAccount marks the function Degraded, and returns an

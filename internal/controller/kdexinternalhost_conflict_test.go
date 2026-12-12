@@ -196,28 +196,120 @@ func assertStillReady(t *testing.T, c client.Client) {
 	assert.False(t, meta.IsStatusConditionTrue(ih.Status.Conditions, string(kdexv1alpha1.ConditionTypeProgressing)), "Progressing: %+v", ih.Status.Conditions)
 }
 
-// A 409 on an owned Deployment is ordinary concurrency: the update is
-// retried against a fresh read and the host stays Ready (#327).
-func TestInternalHostConflict_DeploymentConflictOnceIsRetried(t *testing.T) {
+// A 409 on an owned Deployment is ordinary concurrency: the cache had not yet
+// seen the Deployment's latest resourceVersion. Retrying in place re-reads
+// the same cache, so the reconcile requeues fast instead, keeping the host
+// Ready, and the next pass lands the update (#327).
+func TestInternalHostConflict_DeploymentConflictOnceRequeues(t *testing.T) {
 	var conflicts atomic.Int32
 	conflicts.Store(1)
 	r, c := conflictReconciler(t, &conflicts)
 
-	_, err := reconcileConflictHost(t, r)
+	res, err := reconcileConflictHost(t, r)
 	require.NoError(t, err)
 	assert.Zero(t, conflicts.Load(), "the conflicting update was attempted")
+	assert.Greater(t, res.RequeueAfter, time.Duration(0), "a conflict requeues")
+	assert.LessOrEqual(t, res.RequeueAfter, time.Second, "a conflict requeues within a second")
 	assertStillReady(t, c)
 
 	var dep appsv1.Deployment
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: conflictHost + "-" + conflictHost, Namespace: conflictNamespace}, &dep))
+	assert.Equal(t, "example.test/old:1", dep.Spec.Template.Spec.Containers[0].Image, "no in-place retry against the same cache")
+
+	_, err = reconcileConflictHost(t, r)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: conflictHost + "-" + conflictHost, Namespace: conflictNamespace}, &dep))
 	assert.Equal(t, "example.test/static:2", dep.Spec.Template.Spec.Volumes[len(dep.Spec.Template.Spec.Volumes)-1].Image.Reference,
-		"the retried update landed")
+		"the requeued pass landed the update")
+	assertStillReady(t, c)
 }
 
-// When the conflict outlasts the in-place retries, the reconcile requeues
-// within a second without an error (an error would grow controller-runtime's
-// per-item backoff) and writes no Degraded: the host keeps the Ready status it
-// had, and the next reconcile completes (#327).
+// A conflict that never clears (another writer fighting over the Deployment,
+// a wedged informer) is not left as a silent 1 s loop behind a Ready host:
+// the tenth consecutive conflict marks the host Degraded, naming it and the
+// count, and is returned so controller-runtime's backoff applies (#327).
+func TestInternalHostConflict_PersistentConflictEscalatesToDegraded(t *testing.T) {
+	var conflicts atomic.Int32
+	conflicts.Store(1000)
+	r, c := conflictReconciler(t, &conflicts)
+
+	for i := 1; i < conflictEscalateCount; i++ {
+		_, err := reconcileConflictHost(t, r)
+		require.NoError(t, err, "conflict %d", i)
+		assertStillReady(t, c)
+	}
+	_, err := reconcileConflictHost(t, r)
+	require.Error(t, err, "conflict %d escalates", conflictEscalateCount)
+	ih := storedConflictHost(t, c)
+	degraded := meta.FindStatusCondition(ih.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))
+	require.NotNil(t, degraded)
+	assert.Equal(t, metav1.ConditionTrue, degraded.Status)
+	assert.Equal(t, string(kdexv1alpha1.ConditionReasonReconcileError), degraded.Reason)
+	assert.Contains(t, degraded.Message, conflictNamespace+"/"+conflictHost)
+	assert.Contains(t, degraded.Message, "10 consecutive conflicts")
+}
+
+// 30 s of conflicts escalate too, however few.
+func TestInternalHostConflict_LongConflictEscalatesToDegraded(t *testing.T) {
+	var conflicts atomic.Int32
+	conflicts.Store(1000)
+	r, c := conflictReconciler(t, &conflicts)
+	start := time.Now()
+	r.now = func() time.Time { return start }
+
+	_, err := reconcileConflictHost(t, r)
+	require.NoError(t, err)
+	assertStillReady(t, c)
+
+	later := start.Add(31 * time.Second)
+	r.now = func() time.Time { return later }
+	_, err = reconcileConflictHost(t, r)
+	require.Error(t, err)
+	assert.True(t, meta.IsStatusConditionTrue(storedConflictHost(t, c).Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded)))
+}
+
+// A successful reconcile ends the streak: conflicts that come and go never
+// add up to an escalation.
+func TestInternalHostConflict_SuccessResetsTheStreak(t *testing.T) {
+	var conflicts atomic.Int32
+	r, c := conflictReconciler(t, &conflicts)
+	for round := 0; round < 2; round++ {
+		for i := 1; i < conflictEscalateCount; i++ {
+			conflicts.Store(1)
+			_, err := reconcileConflictHost(t, r)
+			require.NoError(t, err, "round %d conflict %d", round, i)
+		}
+		conflicts.Store(0)
+		_, err := reconcileConflictHost(t, r)
+		require.NoError(t, err)
+		assertStillReady(t, c)
+	}
+}
+
+// The host handler serves the status the host keeps through a conflict, not
+// a Progressing copy: readiness and the checksum key off it (#325, #327).
+func TestInternalHostConflict_KeptStatusIsPublished(t *testing.T) {
+	var conflicts atomic.Int32
+	r, c := conflictReconciler(t, &conflicts)
+	_, err := reconcileConflictHost(t, r) // SetHost, settles Ready
+	require.NoError(t, err)
+	assertStillReady(t, c)
+
+	// The Deployment drifts, so the next pass updates it, and conflicts.
+	var dep appsv1.Deployment
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: conflictHost + "-" + conflictHost, Namespace: conflictNamespace}, &dep))
+	dep.Spec.Template.Spec.Containers[0].Image = "example.test/drifted:1"
+	require.NoError(t, c.Update(context.Background(), &dep))
+	conflicts.Store(1)
+	res, err := reconcileConflictHost(t, r)
+	require.NoError(t, err)
+	require.Greater(t, res.RequeueAfter, time.Duration(0))
+	assert.Equal(t, host.HostStatusReady, r.HostHandler.GetStatus())
+}
+
+// A conflict requeues within a second without an error (an error would grow
+// controller-runtime's per-item backoff) and writes no Degraded: the host
+// keeps the Ready status it had, and the next reconcile completes (#327).
 func TestInternalHostConflict_PersistentConflictRequeuesFastAndKeepsReady(t *testing.T) {
 	var conflicts atomic.Int32
 	conflicts.Store(1000)

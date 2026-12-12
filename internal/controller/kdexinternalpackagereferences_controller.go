@@ -64,6 +64,10 @@ type KDexInternalPackageReferencesReconciler struct {
 	// statusWrites is the last status this reconciler wrote to each IPR;
 	// see writeStatusIfChanged (#327).
 	statusWrites lastStatusWrites[kdexv1alpha1.KDexObjectStatus]
+
+	// conflicts counts each IPR's consecutive reconciles that ended on a
+	// conflict; see transientRequeue (#327).
+	conflicts conflictStreaks
 }
 
 //nolint:gocyclo
@@ -96,10 +100,11 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 	// transient: this reconcile hit a conflict writing an owned object, so
 	// the IPR keeps the status it had. See fail below and
 	// kdex-tech/host-manager#327.
-	var transient transientRequeue
+	transient := r.conflicts.transient(log, "KDexInternalPackageReferences", req.NamespacedName, time.Now())
 
 	// Defer status update
 	defer func() {
+		transient.settle(err)
 		if transient.keepStatus {
 			log.V(2).Info("transient state; keeping the status as read", "res", res)
 			return
@@ -133,10 +138,12 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 
 	// fail ends the reconcile on err. An optimistic-lock conflict writing an
 	// owned object (the Job's ConfigMap or Secret) requeues within a second
-	// and keeps the status; anything else marks the IPR Degraded and is
-	// returned for controller-runtime to retry. See #327.
+	// and keeps the status, until the conflicts persist (see onConflict);
+	// anything else marks the IPR Degraded and is returned for
+	// controller-runtime to retry. See #327.
 	fail := func(err error) (ctrl.Result, error) {
-		if res, ok := transient.onConflict(err); ok {
+		res, ok, failErr := transient.onConflict(err)
+		if ok {
 			log.V(1).Info("conflict writing an owned object; requeueing", "after", res.RequeueAfter, "err", err.Error())
 			return res, nil
 		}
@@ -148,9 +155,9 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 				Ready:       metav1.ConditionFalse,
 			},
 			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
+			failErr.Error(),
 		)
-		return ctrl.Result{}, err
+		return ctrl.Result{}, failErr
 	}
 
 	internalHost, shouldReturn, r1, err := ResolveHost(ctx, r.Client, &ipr, &ipr.Status.Conditions, &ipr.Spec.HostRef, r.RequeueDelay, false)
