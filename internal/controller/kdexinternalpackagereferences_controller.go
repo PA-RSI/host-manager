@@ -512,7 +512,7 @@ func (r *KDexInternalPackageReferencesReconciler) SetupWithManager(mgr ctrl.Mana
 				},
 			})).
 		WithEventFilter(enabledFilter).
-		WithOptions(hostControllerOptions("kdexinternalpackagereferences", mgr)).
+		WithOptions(hostControllerOptions("kdexinternalpackagereferences", mgr, maxExternalReconcileBackoff)).
 		Named("kdexinternalpackagereferences").
 		Complete(r)
 }

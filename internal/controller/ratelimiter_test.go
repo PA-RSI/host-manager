@@ -23,29 +23,39 @@ import (
 // controller-runtime's default per-item backoff is 5 ms x 2^n capped at
 // 1000 s, and only a success resets it. On rsi-dev 42 transient failures in a
 // second pushed the host's next retry minutes out (#327). The host
-// controllers' limiter caps it at maxReconcileBackoff.
+// controllers' limiter caps it: at maxReconcileBackoff for the controllers a
+// serving host waits on, at maxExternalReconcileBackoff for those that hit
+// registries and Jobs.
 func TestHostControllerOptions_BackoffIsCapped(t *testing.T) {
-	opts := hostControllerOptions("kdexinternalhost", nil)
-	require.NotNil(t, opts.RateLimiter)
-	require.NotNil(t, opts.LogConstructor)
+	for name, limit := range map[string]time.Duration{
+		"serving":  maxReconcileBackoff,
+		"external": maxExternalReconcileBackoff,
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := hostControllerOptions("kdexinternalhost", nil, limit)
+			require.NotNil(t, opts.RateLimiter)
+			require.NotNil(t, opts.LogConstructor)
 
-	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "dev", Name: "rsi-dev"}}
-	var last time.Duration
-	for range 30 {
-		last = opts.RateLimiter.When(req)
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "dev", Name: "rsi-dev"}}
+			var last time.Duration
+			for range 30 {
+				last = opts.RateLimiter.When(req)
+			}
+			assert.Equal(t, limit, last, "30 failures reach the cap")
+
+			opts.RateLimiter.Forget(req)
+			assert.LessOrEqual(t, opts.RateLimiter.When(req), 10*time.Millisecond, "a success resets the backoff")
+		})
 	}
-	assert.LessOrEqual(t, last, 60*time.Second, "the 30th failure waits at most 60 s")
-	assert.Equal(t, maxReconcileBackoff, last, "30 failures reach the cap")
-
-	opts.RateLimiter.Forget(req)
-	assert.LessOrEqual(t, opts.RateLimiter.When(req), 10*time.Millisecond, "a success resets the backoff")
+	assert.Equal(t, 60*time.Second, maxReconcileBackoff)
+	assert.Equal(t, 5*time.Minute, maxExternalReconcileBackoff)
 }
 
 // Each controller gets its own limiter: one controller's failures must not
 // back off another's items.
 func TestHostControllerOptions_LimiterPerController(t *testing.T) {
-	a := hostControllerOptions("a", nil)
-	b := hostControllerOptions("b", nil)
+	a := hostControllerOptions("a", nil, maxReconcileBackoff)
+	b := hostControllerOptions("b", nil, maxReconcileBackoff)
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "dev", Name: "rsi-dev"}}
 	for range 10 {
 		a.RateLimiter.When(req)

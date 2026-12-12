@@ -1099,7 +1099,7 @@ func (r *KDexInternalHostReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithEventFilter(enabledFilter).
 		// The capped backoff keeps a serving host from waiting minutes to
 		// recover from a transient error (#327).
-		WithOptions(hostControllerOptions("kdexinternalhost", mgr)).
+		WithOptions(hostControllerOptions("kdexinternalhost", mgr, maxReconcileBackoff)).
 		Named("kdexinternalhost").
 		Complete(r)
 }

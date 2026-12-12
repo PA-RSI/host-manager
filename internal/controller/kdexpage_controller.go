@@ -618,7 +618,7 @@ func (r *KDexPageReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			MakeHandlerByReferencePath(r.Client, r.Scheme, &kdexv1alpha1.KDexPage{}, &kdexv1alpha1.KDexPageList{}, "{.Spec.Rewrite.TargetRef}"),
 			builder.WithPredicates(referencedResourcePredicate)).
 		WithEventFilter(enabledFilter).
-		WithOptions(hostControllerOptions("kdexpage", mgr)).
+		WithOptions(hostControllerOptions("kdexpage", mgr, maxReconcileBackoff)).
 		Named("kdexpage").
 		Complete(r)
 }

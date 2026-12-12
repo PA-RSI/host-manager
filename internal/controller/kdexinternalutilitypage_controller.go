@@ -456,7 +456,7 @@ func (r *KDexInternalUtilityPageReconciler) SetupWithManager(mgr ctrl.Manager) e
 		Watches(
 			&kdexv1alpha1.KDexClusterScriptLibrary{},
 			MakeHandlerByReferencePath(r.Client, r.Scheme, &kdexv1alpha1.KDexInternalUtilityPage{}, &kdexv1alpha1.KDexInternalUtilityPageList{}, "{.Spec.ScriptLibraryRef}")).
-		WithOptions(hostControllerOptions("kdexinternalutilitypage", mgr)).
+		WithOptions(hostControllerOptions("kdexinternalutilitypage", mgr, maxReconcileBackoff)).
 		Named("kdexinternalutilitypage").
 		Complete(r)
 }

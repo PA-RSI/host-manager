@@ -183,7 +183,7 @@ func (r *KDexInternalTranslationReconciler) SetupWithManager(mgr ctrl.Manager) e
 		Watches(
 			&kdexv1alpha1.KDexInternalHost{},
 			MakeHandlerByReferencePath(r.Client, r.Scheme, &kdexv1alpha1.KDexInternalTranslation{}, &kdexv1alpha1.KDexInternalTranslationList{}, "{.Spec.HostRef}")).
-		WithOptions(hostControllerOptions("kdexinternaltranslation", mgr)).
+		WithOptions(hostControllerOptions("kdexinternaltranslation", mgr, maxReconcileBackoff)).
 		Named("kdexinternaltranslation").
 		Complete(r)
 }

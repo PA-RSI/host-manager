@@ -714,7 +714,7 @@ func (r *KDexFunctionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			ctrlbuilder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(mapServiceToFunctions)).
 		Watches(&discoveryv1.EndpointSlice{}, handler.EnqueueRequestsFromMapFunc(mapEndpointSliceToFunctions)).
-		WithOptions(hostControllerOptions("kdexfunction", mgr)).
+		WithOptions(hostControllerOptions("kdexfunction", mgr, maxExternalReconcileBackoff)).
 		Named("kdexfunction")
 
 	return builder.Complete(r)
