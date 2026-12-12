@@ -29,7 +29,6 @@ import (
 	"github.com/kdex-tech/host-manager/internal/packref"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,6 +60,10 @@ type KDexInternalPackageReferencesReconciler struct {
 	// verifyImage stands in for verifyBuiltImage in tests, which have no
 	// registry to pull from; nil means verifyBuiltImage.
 	verifyImage func(ctx context.Context, ipr *kdexv1alpha1.KDexInternalPackageReferences, imageRef string, secrets kdexv1alpha1.Secrets) ([]VersionMismatch, error)
+
+	// statusWrites is the last status this reconciler wrote to each IPR;
+	// see writeStatusIfChanged (#327).
+	statusWrites lastStatusWrites[kdexv1alpha1.KDexObjectStatus]
 }
 
 //nolint:gocyclo
@@ -109,19 +112,10 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 		// LastTransitionTime even when the net settled status is unchanged. An
 		// unconditional Status().Update() would then bump resourceVersion every
 		// reconcile, re-firing the controller's own For() watch and self-looping
-		// (pegs a CPU core). See kdex-tech/host-manager#131 (#126 residual).
-		if !objectStatusEqual(observedStatus, &ipr.Status) {
-			updateErr := r.Status().Update(ctx, &ipr)
-			if updateErr != nil {
-				if kerrors.IsConflict(updateErr) {
-					err = nil
-					res = ctrl.Result{RequeueAfter: 50 * time.Millisecond}
-				} else {
-					err = updateErr
-					res = ctrl.Result{}
-				}
-			}
-		}
+		// (pegs a CPU core). See kdex-tech/host-manager#131 (#126 residual) and
+		// writeStatusIfChanged (#327).
+		writeStatusIfChanged(ctx, &r.statusWrites, &ipr, observedStatus, &ipr.Status, objectStatusEqual, time.Now(),
+			plainStatusUpdate(ctx, r.Client, &ipr), &res, &err)
 
 		log.V(3).Info("status", "status", ipr.Status, "err", err, "res", res)
 	}()

@@ -98,6 +98,10 @@ type KDexFunctionReconciler struct {
 	HostHandler         *host.HostHandler
 	RequeueDelay        time.Duration
 	Scheme              *runtime.Scheme
+
+	// statusWrites is the last status this reconciler wrote to each
+	// function; see writeStatusIfChanged (#327).
+	statusWrites lastStatusWrites[kdexv1alpha1.KDexFunctionStatus]
 }
 
 type handlerContext struct {
@@ -176,19 +180,10 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// reconcile, re-firing the controller's own For() watch and self-looping
 		// (pegs a CPU core). functionStatusEqual ignores LastTransitionTime but
 		// compares every meaningful field (State/URL/conditions/etc.). See
-		// kdex-tech/host-manager#131 (#126 residual).
-		if !functionStatusEqual(observedStatus, &function.Status) {
-			updateErr := r.Status().Update(ctx, &function)
-			if updateErr != nil {
-				if kerrors.IsConflict(updateErr) {
-					err = nil
-					res = ctrl.Result{RequeueAfter: 50 * time.Millisecond}
-				} else {
-					err = updateErr
-					res = ctrl.Result{}
-				}
-			}
-		}
+		// kdex-tech/host-manager#131 (#126 residual) and writeStatusIfChanged
+		// (#327).
+		writeStatusIfChanged(ctx, &r.statusWrites, &function, observedStatus, &function.Status, functionStatusEqual, time.Now(),
+			plainStatusUpdate(ctx, r.Client, &function), &res, &err)
 
 		log.V(3).Info("status", "status", function.Status, "err", err, "res", res)
 	}()

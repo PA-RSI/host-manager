@@ -39,7 +39,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -98,6 +97,10 @@ type KDexInternalHostReconciler struct {
 	// status writes but wake on anyone else's, and spaces those writes out.
 	// See internalHostWakePredicate and updateStatus (#323).
 	ownStatusWrites ownStatusWrites
+
+	// statusWrites is the last status this reconciler wrote to each host;
+	// see writeStatusIfChanged (#327).
+	statusWrites lastStatusWrites[kdexv1alpha1.KDexObjectStatus]
 
 	// warmup tracks this process's wait for the host handler to warm up
 	// before the host first loads; see warmupRequeue (#325).
@@ -159,33 +162,14 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			r.HostHandler.SetStatus(&internalHost.Status)
 		}
 		logDegradedTransition(log, observedStatus.Conditions, internalHost.Status.Conditions)
-		// Only write status when it actually changed. An unconditional
-		// Status().Update() bumps resourceVersion on every reconcile, and
-		// every InternalHost RV bump fans out to all controllers watching it
-		// (the focal host reconciles ~every 5 min from nexus-manager's resync).
-		// See kdex-tech/host-manager#102.
-		if objectStatusEqual(observedStatus, &internalHost.Status) {
-			log.V(3).Info("status unchanged, skipping update", "res", res)
-			return
-		}
-		wait, updateErr := r.updateStatus(ctx, &internalHost)
-		if wait > 0 {
-			// Damped (see updateStatus): write once the window has passed.
-			log.V(2).Info("status changed again within a second of this process's last write; deferring it", "after", wait)
-			if err == nil && (res.RequeueAfter == 0 || res.RequeueAfter > wait) {
-				res.RequeueAfter = wait
-			}
-			return
-		}
-		if updateErr != nil {
-			if kerrors.IsConflict(updateErr) {
-				err = nil
-				res = ctrl.Result{RequeueAfter: 50 * time.Millisecond}
-			} else {
-				err = updateErr
-				res = ctrl.Result{}
-			}
-		}
+		// Only write status when it actually changed: every InternalHost RV
+		// bump fans out to all controllers watching it (the focal host
+		// reconciles ~every 5 min from nexus-manager's resync). See
+		// kdex-tech/host-manager#102, and writeStatusIfChanged for why a
+		// read that predates this process's own last write is not trusted
+		// to say so (#327). updateStatus damps the writes (#323).
+		writeStatusIfChanged(ctx, &r.statusWrites, &internalHost, observedStatus, &internalHost.Status, objectStatusEqual, r.clock(),
+			func() (time.Duration, error) { return r.updateStatus(ctx, &internalHost) }, &res, &err)
 
 		log.V(3).Info("status", "status", internalHost.Status, "err", err, "res", res)
 	}()

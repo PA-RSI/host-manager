@@ -27,7 +27,6 @@ import (
 	"github.com/kdex-tech/host-manager/internal/host"
 	pages "github.com/kdex-tech/host-manager/internal/page"
 	"k8s.io/apimachinery/pkg/api/equality"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -51,6 +50,10 @@ type KDexPageReconciler struct {
 	HostHandler         *host.HostHandler
 	RequeueDelay        time.Duration
 	Scheme              *runtime.Scheme
+
+	// statusWrites is the last status this reconciler wrote to each page;
+	// see writeStatusIfChanged (#327).
+	statusWrites lastStatusWrites[kdexv1alpha1.KDexObjectStatus]
 }
 
 //nolint:gocyclo
@@ -91,19 +94,10 @@ func (r *KDexPageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		// settled status is unchanged. An unconditional Status().Update() would
 		// then bump resourceVersion every reconcile, re-firing the controller's
 		// own For() watch and self-looping (~25 reconciles/sec, pegging a CPU
-		// core). See kdex-tech/host-manager#126.
-		if !objectStatusEqual(observedStatus, &page.Status) {
-			updateErr := r.Status().Update(ctx, &page)
-			if updateErr != nil {
-				if kerrors.IsConflict(updateErr) {
-					err = nil
-					res = ctrl.Result{RequeueAfter: 50 * time.Millisecond}
-				} else {
-					err = updateErr
-					res = ctrl.Result{}
-				}
-			}
-		}
+		// core). See kdex-tech/host-manager#126, and writeStatusIfChanged
+		// (#327).
+		writeStatusIfChanged(ctx, &r.statusWrites, &page, observedStatus, &page.Status, objectStatusEqual, time.Now(),
+			plainStatusUpdate(ctx, r.Client, &page), &res, &err)
 
 		if meta.IsStatusConditionFalse(page.Status.Conditions, string(kdexv1alpha1.ConditionTypeReady)) {
 			r.HostHandler.RemovePage(page.Name)
