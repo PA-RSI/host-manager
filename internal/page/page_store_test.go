@@ -74,7 +74,9 @@ func TestPageHandler_SameInput(t *testing.T) {
 // it narrow access? This count trips when a field is added or removed, so
 // that question gets asked (#325 quad).
 func TestPageHandler_FieldsAreAccountedFor(t *testing.T) {
-	assert.Equal(t, 14, reflect.TypeFor[PageHandler]().NumField(),
+	// PackageSources and ScriptLibraries (#327) are inputs SameInput
+	// compares (they move with PackageReferences); they gate no access.
+	assert.Equal(t, 16, reflect.TypeFor[PageHandler]().NumField(),
 		"PageHandler gained or lost a field: weigh it in SameInput and NarrowsAccess, then update this count")
 }
 

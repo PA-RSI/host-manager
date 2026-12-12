@@ -14,6 +14,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -89,6 +90,16 @@ func libraryPage(name, basePath string, packageRefs ...kdexv1alpha1.PackageRefer
 	return p, page.PageHandler{Name: name, Page: &p.Spec, PackageReferences: packageRefs}
 }
 
+// declaredBy records src as the source of every package the handler holds,
+// as the page reconcile does (packageSources).
+func declaredBy(h page.PageHandler, src client.Object) page.PageHandler {
+	h.PackageSources = map[string][]kdexv1alpha1.KDexObjectReference{}
+	for _, ref := range h.PackageReferences {
+		h.PackageSources[page.PackageKey(ref)] = []kdexv1alpha1.KDexObjectReference{sourceOf(src)}
+	}
+	return h
+}
+
 // buildingPackages is the host's KDexInternalPackageReferences while its
 // packages image (re)builds, so the reconcile needs no registry.
 func buildingPackages() *kdexv1alpha1.KDexInternalPackageReferences {
@@ -128,8 +139,8 @@ func TestInternalHostPackages_LibraryVersionChangeConverges(t *testing.T) {
 
 	var conflicts atomic.Int32
 	r, c := conflictReconciler(t, &conflicts, library, stale, fresh, buildingPackages())
-	r.HostHandler.Pages.Set(staleHandler)
-	r.HostHandler.Pages.Set(freshHandler)
+	r.HostHandler.Pages.Set(declaredBy(staleHandler, library))
+	r.HostHandler.Pages.Set(declaredBy(freshHandler, library))
 
 	_, err := reconcileConflictHost(t, r)
 	require.NoError(t, err, "a library version change in flight is not an error")
@@ -140,7 +151,7 @@ func TestInternalHostPackages_LibraryVersionChangeConverges(t *testing.T) {
 
 	// page-a re-renders at 1.4.0: same outcome, nothing dropped.
 	_, staleHandler = libraryPage("page-a", "/a", pkgRef("@kdex-tech/ui", "1.4.0"))
-	r.HostHandler.Pages.Set(staleHandler)
+	r.HostHandler.Pages.Set(declaredBy(staleHandler, library))
 	_, err = reconcileConflictHost(t, r)
 	require.NoError(t, err)
 	assert.Equal(t, []kdexv1alpha1.PackageReference{pkgRef("@kdex-tech/ui", "1.4.0")}, storedPackageRefs(t, c))
@@ -161,14 +172,85 @@ func TestInternalHostPackages_NoLiveVersionWaits(t *testing.T) {
 
 	var conflicts atomic.Int32
 	r, c := conflictReconciler(t, &conflicts, library, a, b, buildingPackages())
-	r.HostHandler.Pages.Set(aHandler)
-	r.HostHandler.Pages.Set(bHandler)
+	r.HostHandler.Pages.Set(declaredBy(aHandler, library))
+	r.HostHandler.Pages.Set(declaredBy(bHandler, library))
 
 	res, err := reconcileConflictHost(t, r)
 	require.NoError(t, err)
 	assert.Positive(t, res.RequeueAfter)
 	assert.LessOrEqual(t, res.RequeueAfter, r.RequeueDelay)
 	assertStillReady(t, c)
+}
+
+// The wait is bounded: versions that no source declares for 60 s are not
+// converging (a library was deleted while pages still hold its versions, or
+// a page that never re-renders). The host reports the two-versions error,
+// Degraded, instead of waiting forever with its old status (#327).
+func TestInternalHostPackages_NoLiveVersionWaitIsBounded(t *testing.T) {
+	library := &kdexv1alpha1.KDexClusterScriptLibrary{
+		ObjectMeta: metav1.ObjectMeta{Name: "kdex-default-script-library"},
+		Spec: kdexv1alpha1.KDexScriptLibrarySpec{
+			PackageReference: &kdexv1alpha1.PackageReference{Name: "@kdex-tech/ui", Version: "1.5.0"},
+		},
+	}
+	a, aHandler := libraryPage("page-a", "/a", pkgRef("@kdex-tech/ui", "1.2.18"))
+	b, bHandler := libraryPage("page-b", "/b", pkgRef("@kdex-tech/ui", "1.4.0"))
+
+	var conflicts atomic.Int32
+	r, c := conflictReconciler(t, &conflicts, library, a, b, buildingPackages())
+	r.HostHandler.Pages.Set(declaredBy(aHandler, library))
+	r.HostHandler.Pages.Set(declaredBy(bHandler, library))
+	start := time.Now()
+	r.now = func() time.Time { return start }
+
+	res, err := reconcileConflictHost(t, r)
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter)
+	assertStillReady(t, c)
+
+	soon := start.Add(30 * time.Second)
+	r.now = func() time.Time { return soon }
+	res, err = reconcileConflictHost(t, r)
+	require.NoError(t, err, "still within the bound")
+	assert.Positive(t, res.RequeueAfter)
+
+	later := start.Add(61 * time.Second)
+	r.now = func() time.Time { return later }
+	_, err = reconcileConflictHost(t, r)
+	require.Error(t, err, "past the bound the wait is a fault")
+	assert.Contains(t, err.Error(), "package @kdex-tech/ui is referenced at two versions")
+	assert.True(t, meta.IsStatusConditionTrue(storedConflictHost(t, c).Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded)))
+}
+
+// Only the sources this host reaches decide which version is live. A library
+// in another namespace that no page of this host uses, still declaring the
+// old version, must not keep that version alive and bring back the
+// two-versions error (#327).
+func TestInternalHostPackages_UnrelatedLibraryDoesNotKeepAStaleVersionLive(t *testing.T) {
+	library := &kdexv1alpha1.KDexClusterScriptLibrary{
+		ObjectMeta: metav1.ObjectMeta{Name: "kdex-default-script-library"},
+		Spec: kdexv1alpha1.KDexScriptLibrarySpec{
+			PackageReference: &kdexv1alpha1.PackageReference{Name: "@kdex-tech/ui", Version: "1.4.0"},
+		},
+	}
+	unrelated := &kdexv1alpha1.KDexScriptLibrary{
+		ObjectMeta: metav1.ObjectMeta{Name: "someone-elses-library", Namespace: "elsewhere"},
+		Spec: kdexv1alpha1.KDexScriptLibrarySpec{
+			PackageReference: &kdexv1alpha1.PackageReference{Name: "@kdex-tech/ui", Version: "1.2.18"},
+		},
+	}
+	stale, staleHandler := libraryPage("page-a", "/a", pkgRef("@kdex-tech/ui", "1.2.18"))
+	fresh, freshHandler := libraryPage("page-b", "/b", pkgRef("@kdex-tech/ui", "1.4.0"))
+
+	var conflicts atomic.Int32
+	r, c := conflictReconciler(t, &conflicts, library, unrelated, stale, fresh, buildingPackages())
+	r.HostHandler.Pages.Set(declaredBy(staleHandler, library))
+	r.HostHandler.Pages.Set(declaredBy(freshHandler, library))
+
+	_, err := reconcileConflictHost(t, r)
+	require.NoError(t, err)
+	assert.False(t, meta.IsStatusConditionTrue(storedConflictHost(t, c).Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded)))
+	assert.Equal(t, []kdexv1alpha1.PackageReference{pkgRef("@kdex-tech/ui", "1.4.0")}, storedPackageRefs(t, c))
 }
 
 // Two different user-authored references to two versions of one package,
@@ -187,8 +269,8 @@ func TestInternalHostPackages_GenuineTwoVersionsStillErrors(t *testing.T) {
 
 	var conflicts atomic.Int32
 	r, c := conflictReconciler(t, &conflicts, appV1, appV2, a, b, buildingPackages())
-	r.HostHandler.Pages.Set(aHandler)
-	r.HostHandler.Pages.Set(bHandler)
+	r.HostHandler.Pages.Set(declaredBy(aHandler, appV1))
+	r.HostHandler.Pages.Set(declaredBy(bHandler, appV2))
 
 	_, err := reconcileConflictHost(t, r)
 	require.Error(t, err)

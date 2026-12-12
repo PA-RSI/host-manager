@@ -20,18 +20,23 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/kdex-tech/host-manager/internal/host"
 	"github.com/kdex-tech/host-manager/internal/page"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 	"kdex.dev/crds/configuration"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
 const UTILITY_PAGE_FINALIZER = "kdex-tech/kdex-host-utility-page-finalizer"
@@ -135,7 +140,9 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 
 	backendRefs := []kdexv1alpha1.KDexObjectReference{}
 	defaultBackendServerImage := r.Configuration.BackendDefault.ServerImage
-	packageRefs := []kdexv1alpha1.PackageReference{}
+	// sources collects the package refs with the objects that declare them,
+	// and the script libraries the page reaches (#327).
+	sources := &packageSources{}
 	scriptDefs := []kdexv1alpha1.ScriptDef{}
 
 	archetypeObj, shouldReturn, r1, err := ResolveOrDefaultPageArchetype(ctx, r.Client, &internalUtilityPage, &internalUtilityPage.Status.Conditions, internalUtilityPage.Spec.PageArchetypeRef, r.RequeueDelay)
@@ -173,9 +180,7 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 			scriptLibrary = v.Spec
 		}
 
-		if scriptLibrary.PackageReference != nil {
-			packageRefs = append(packageRefs, *scriptLibrary.PackageReference)
-		}
+		sources.library(archetypeScriptLibraryObj, scriptLibrary.PackageReference)
 		scriptDefs = append(scriptDefs, scriptLibrary.Scripts...)
 	}
 
@@ -195,10 +200,10 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 
 			switch v := content.AppObj.(type) {
 			case *kdexv1alpha1.KDexApp:
-				packageRefs = append(packageRefs, v.Spec.PackageReference)
+				sources.app(v, v.Spec.PackageReference)
 				scriptDefs = append(scriptDefs, v.Spec.Scripts...)
 			case *kdexv1alpha1.KDexClusterApp:
-				packageRefs = append(packageRefs, v.Spec.PackageReference)
+				sources.app(v, v.Spec.PackageReference)
 				scriptDefs = append(scriptDefs, v.Spec.Scripts...)
 			}
 		}
@@ -246,9 +251,7 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 				scriptLibrary = v.Spec
 			}
 
-			if scriptLibrary.PackageReference != nil {
-				packageRefs = append(packageRefs, *scriptLibrary.PackageReference)
-			}
+			sources.library(footerScriptLibraryObj, scriptLibrary.PackageReference)
 			scriptDefs = append(scriptDefs, scriptLibrary.Scripts...)
 		}
 	}
@@ -295,9 +298,7 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 				scriptLibrary = v.Spec
 			}
 
-			if scriptLibrary.PackageReference != nil {
-				packageRefs = append(packageRefs, *scriptLibrary.PackageReference)
-			}
+			sources.library(headerScriptLibraryObj, scriptLibrary.PackageReference)
 			scriptDefs = append(scriptDefs, scriptLibrary.Scripts...)
 		}
 	}
@@ -339,9 +340,7 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 				scriptLibrary = v.Spec
 			}
 
-			if scriptLibrary.PackageReference != nil {
-				packageRefs = append(packageRefs, *scriptLibrary.PackageReference)
-			}
+			sources.library(navigationScriptLibraryObj, scriptLibrary.PackageReference)
 			scriptDefs = append(scriptDefs, scriptLibrary.Scripts...)
 		}
 	}
@@ -365,9 +364,7 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 			scriptLibrary = v.Spec
 		}
 
-		if scriptLibrary.PackageReference != nil {
-			packageRefs = append(packageRefs, *scriptLibrary.PackageReference)
-		}
+		sources.library(scriptLibraryObj, scriptLibrary.PackageReference)
 		scriptDefs = append(scriptDefs, scriptLibrary.Scripts...)
 	}
 
@@ -375,7 +372,7 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 	// successfully.
 
 	uniqueBackendRefs := UniqueBackendRefs(backendRefs)
-	uniquePackageRefs := UniquePackageRefs(packageRefs)
+	uniquePackageRefs := UniquePackageRefs(sources.refs)
 	uniqueScriptDefs := UniqueScriptDefs(scriptDefs)
 
 	log.V(2).Info(
@@ -385,7 +382,7 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 		"uniqueScriptDefs", uniqueScriptDefs,
 	)
 
-	r.HostHandler.AddOrUpdateUtilityPage(buildUtilityPagePageHandler(
+	utilityPageHandler := buildUtilityPagePageHandler(
 		&internalUtilityPage,
 		pageArchetypeSpec.Content,
 		contentsMap,
@@ -395,7 +392,9 @@ func (r *KDexInternalUtilityPageReconciler) Reconcile(ctx context.Context, req c
 		uniquePackageRefs,
 		uniqueBackendRefs,
 		uniqueScriptDefs,
-	))
+	)
+	sources.into(&utilityPageHandler)
+	r.HostHandler.AddOrUpdateUtilityPage(utilityPageHandler)
 
 	kdexv1alpha1.SetConditions(
 		&internalUtilityPage.Status.Conditions,
@@ -456,9 +455,39 @@ func (r *KDexInternalUtilityPageReconciler) SetupWithManager(mgr ctrl.Manager) e
 		Watches(
 			&kdexv1alpha1.KDexClusterScriptLibrary{},
 			MakeHandlerByReferencePath(r.Client, r.Scheme, &kdexv1alpha1.KDexInternalUtilityPage{}, &kdexv1alpha1.KDexInternalUtilityPageList{}, "{.Spec.ScriptLibraryRef}")).
+		// The libraries a utility page reaches through its archetype,
+		// header, footer or navigations too (#327).
+		Watches(
+			&kdexv1alpha1.KDexScriptLibrary{},
+			handler.EnqueueRequestsFromMapFunc(r.utilityPagesReachingScriptLibrary),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(
+			&kdexv1alpha1.KDexClusterScriptLibrary{},
+			handler.EnqueueRequestsFromMapFunc(r.utilityPagesReachingScriptLibrary),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		WithOptions(hostControllerOptions("kdexinternalutilitypage", mgr, maxReconcileBackoff)).
 		Named("kdexinternalutilitypage").
 		Complete(r)
+}
+
+// utilityPagesReachingScriptLibrary maps a script library change to the
+// utility pages that reached it when they last rendered; see
+// KDexPageReconciler.pagesReachingScriptLibrary (#327).
+func (r *KDexInternalUtilityPageReconciler) utilityPagesReachingScriptLibrary(_ context.Context, obj client.Object) []ctrl.Request {
+	library := sourceOf(obj)
+	var reqs []ctrl.Request
+	for _, t := range []kdexv1alpha1.KDexUtilityPageType{
+		kdexv1alpha1.AnnouncementUtilityPageType,
+		kdexv1alpha1.ConsentUtilityPageType,
+		kdexv1alpha1.ErrorUtilityPageType,
+		kdexv1alpha1.LoginUtilityPageType,
+	} {
+		h := r.HostHandler.GetUtilityPageHandler(t)
+		if h.Name != "" && slices.Contains(h.ScriptLibraries, library) {
+			reqs = append(reqs, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: r.ControllerNamespace, Name: h.Name}})
+		}
+	}
+	return reqs
 }
 
 // buildUtilityPagePageHandler assembles the PageHandler the reconciler

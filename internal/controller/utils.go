@@ -315,8 +315,9 @@ func packageRefsForIPR(hostNamespace string, refs []kdexv1alpha1.PackageReferenc
 
 // settlePackageVersions decides each package that refs name at more than one
 // version by which of those versions a live source still declares. live maps
-// a package name to the versions the package-declaring objects (script
-// libraries and apps) declare now.
+// a package name to the versions that the sources this host reaches (the
+// script libraries and apps its pages rendered from, and its own and its
+// theme's library) declare now; see livePackageVersions.
 //
 // A host's package refs come from two places read at different times: the
 // host's own and its theme's script library, read this reconcile, and each
@@ -338,7 +339,8 @@ func packageRefsForIPR(hostNamespace string, refs []kdexv1alpha1.PackageReferenc
 //     the conflict.
 //   - when none is live, the change is still in flight (the library moved
 //     again before the pages caught up): waiting is true and refs are
-//     returned as they are.
+//     returned as they are. The host waits up to packageConvergenceWaitLimit
+//     for that, then reports the two versions.
 //
 // A package at one version is never touched, whether a source declares it or
 // not.

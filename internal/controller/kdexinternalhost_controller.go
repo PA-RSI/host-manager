@@ -105,6 +105,10 @@ type KDexInternalHostReconciler struct {
 	// conflict; see transientRequeue (#327).
 	conflicts conflictStreaks
 
+	// packageWaits is when each host's wait for its package versions to
+	// converge began; see packageConvergenceWaitLimit (#327).
+	packageWaits waitStarts
+
 	// warmup tracks this process's wait for the host handler to warm up
 	// before the host first loads; see warmupRequeue (#325).
 	warmup struct {
@@ -304,6 +308,11 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// pages' refs follow.
 	packageRefs = append(packageRefs, hostScopeRefs...)
 
+	// reached records where each package ref came from, to decide a
+	// package at two versions by the sources this host reaches (#327).
+	reached := newHostPackageSources()
+	reached.hostScope(hostScopeRefs)
+
 	var utilityPages kdexv1alpha1.KDexInternalUtilityPageList
 	if err := r.List(ctx, &utilityPages, client.InNamespace(r.ControllerNamespace), client.MatchingFields{internal.HOST_INDEX_KEY: r.FocalHost}); err != nil {
 		return fail(fmt.Errorf("failed to list utility pages: %w", err))
@@ -332,6 +341,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 
 		packageRefs = append(packageRefs, pageHandler.PackageReferences...)
+		reached.addPage(pageHandler)
 		backendRefs = append(backendRefs, pageHandler.RequiredBackends...)
 		// we don't add page scripts here, because they are added by the pages
 
@@ -387,33 +397,58 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 
 		packageRefs = append(packageRefs, pageHandler.PackageReferences...)
+		reached.addPage(pageHandler)
 		backendRefs = append(backendRefs, pageHandler.RequiredBackends...)
 		// we don't add page scripts here, because they are added by the pages
 	}
 
 	uniqueBackendRefs := UniqueBackendRefs(backendRefs)
 	settledPackageRefs := UniquePackageRefs(packageRefs)
+	// convergenceTimedOut: package versions no reached source declares
+	// have been waited on past packageConvergenceWaitLimit.
+	convergenceTimedOut := false
 	if hasPackageAtTwoVersions(settledPackageRefs) {
 		// Usually a shared script library changing version while the pages
 		// that reach it re-render one by one. See settlePackageVersions
 		// (#327).
-		live, err := r.livePackageVersions(ctx)
+		live, err := livePackageVersions(ctx, r.Client, settledPackageRefs, reached)
 		if err != nil {
 			return fail(err)
 		}
-		var dropped []kdexv1alpha1.PackageReference
-		var waiting bool
-		settledPackageRefs, dropped, waiting = settlePackageVersions(settledPackageRefs, live)
+		settled, dropped, waiting := settlePackageVersions(settledPackageRefs, live)
 		if waiting {
-			log.Info("package versions are converging and no source declares any of them yet; waiting", "packageRefs", settledPackageRefs)
-			return transient.wait(packageConvergenceRequeueDelay), nil
+			now := r.clock()
+			since, first := r.packageWaits.start(req.NamespacedName, now)
+			if now.Sub(since) < packageConvergenceWaitLimit {
+				msg := "package versions are converging and no source declares any of them yet; waiting"
+				if first {
+					log.Info(msg, "limit", packageConvergenceWaitLimit, "holders", reached.holdersOf(settledPackageRefs))
+				} else {
+					log.V(1).Info(msg, "since", since)
+				}
+				return transient.wait(packageConvergenceRequeueDelay), nil
+			}
+			convergenceTimedOut = true
+		} else {
+			r.packageWaits.stop(req.NamespacedName)
+			settledPackageRefs = settled
+			if len(dropped) > 0 {
+				// The pages holding a dropped version re-render on the
+				// library change that dropped it (KDexPage's script
+				// library watch); until then this repeats on every host
+				// reconcile, so it stays at V(1).
+				log.V(1).Info("package versions are converging; using the versions their sources declare now",
+					"dropped", dropped, "heldBy", reached.holdersOf(dropped))
+			}
 		}
-		if len(dropped) > 0 {
-			log.Info("package versions are converging; using the versions their sources declare now", "dropped", dropped)
-		}
+	} else {
+		r.packageWaits.stop(req.NamespacedName)
 	}
 	uniquePackageRefs, err := packageRefsForIPR(internalHost.Namespace, settledPackageRefs)
 	if err != nil {
+		if convergenceTimedOut {
+			err = fmt.Errorf("package versions did not converge within %s: %w", packageConvergenceWaitLimit, err)
+		}
 		return fail(err)
 	}
 	uniqueScriptDefs := UniqueScriptDefs(scriptDefs)
@@ -1327,56 +1362,40 @@ func (r *KDexInternalHostReconciler) packagesPendingOutcome(
 // tries again. See settlePackageVersions (#327).
 const packageConvergenceRequeueDelay = 2 * time.Second
 
-// livePackageVersions returns, by package name, the versions that the
-// package-declaring objects in the cache declare now: cluster and namespaced
-// script libraries and apps, the only sources of a page's or host's package
-// refs. It is read only when a package is referenced at two versions, to
-// tell a stale page handler from a real conflict (settlePackageVersions).
-func (r *KDexInternalHostReconciler) livePackageVersions(ctx context.Context) (map[string]map[string]bool, error) {
-	live := map[string]map[string]bool{}
-	add := func(ref *kdexv1alpha1.PackageReference) {
-		if ref == nil || ref.Name == "" {
-			return
-		}
-		if live[ref.Name] == nil {
-			live[ref.Name] = map[string]bool{}
-		}
-		live[ref.Name][ref.Version] = true
-	}
+// packageConvergenceWaitLimit bounds that wait, from its first occurrence.
+// Versions no source has declared for this long are not converging: a
+// library was deleted while pages still hold its versions, or a page never
+// re-renders. The host then reports the two-versions error, Degraded,
+// rather than wait forever with the status it had (#327).
+const packageConvergenceWaitLimit = 60 * time.Second
 
-	var clusterLibraries kdexv1alpha1.KDexClusterScriptLibraryList
-	if err := r.List(ctx, &clusterLibraries); err != nil {
-		return nil, fmt.Errorf("failed to list cluster script libraries: %w", err)
-	}
-	for i := range clusterLibraries.Items {
-		add(clusterLibraries.Items[i].Spec.PackageReference)
-	}
+// waitStarts remembers, per object, when a wait that is still going on
+// began.
+type waitStarts struct {
+	mu    sync.Mutex
+	since map[types.NamespacedName]time.Time
+}
 
-	var libraries kdexv1alpha1.KDexScriptLibraryList
-	if err := r.List(ctx, &libraries); err != nil {
-		return nil, fmt.Errorf("failed to list script libraries: %w", err)
+// start returns when key's current wait began, starting it at now if none
+// is going on; first reports whether it started now.
+func (w *waitStarts) start(key types.NamespacedName, now time.Time) (since time.Time, first bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if s, ok := w.since[key]; ok {
+		return s, false
 	}
-	for i := range libraries.Items {
-		add(libraries.Items[i].Spec.PackageReference)
+	if w.since == nil {
+		w.since = map[types.NamespacedName]time.Time{}
 	}
+	w.since[key] = now
+	return now, true
+}
 
-	var clusterApps kdexv1alpha1.KDexClusterAppList
-	if err := r.List(ctx, &clusterApps); err != nil {
-		return nil, fmt.Errorf("failed to list cluster apps: %w", err)
-	}
-	for i := range clusterApps.Items {
-		add(&clusterApps.Items[i].Spec.PackageReference)
-	}
-
-	var apps kdexv1alpha1.KDexAppList
-	if err := r.List(ctx, &apps); err != nil {
-		return nil, fmt.Errorf("failed to list apps: %w", err)
-	}
-	for i := range apps.Items {
-		add(&apps.Items[i].Spec.PackageReference)
-	}
-
-	return live, nil
+// stop ends key's wait.
+func (w *waitStarts) stop(key types.NamespacedName) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.since, key)
 }
 
 func (r *KDexInternalHostReconciler) createOrUpdatePackageReferences(
