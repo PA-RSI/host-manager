@@ -143,8 +143,9 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	hostSet := false
 
 	// transient: this reconcile ended on a transient state (a conflict
-	// writing an owned object), so the host keeps the status it had. See
-	// fail below and kdex-tech/host-manager#327.
+	// writing an owned object, or package versions still converging), so
+	// the host keeps the status it had. See fail below and
+	// kdex-tech/host-manager#327.
 	var transient transientRequeue
 
 	// Defer status update
@@ -391,7 +392,27 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	uniqueBackendRefs := UniqueBackendRefs(backendRefs)
-	uniquePackageRefs, err := packageRefsForIPR(internalHost.Namespace, UniquePackageRefs(packageRefs))
+	settledPackageRefs := UniquePackageRefs(packageRefs)
+	if hasPackageAtTwoVersions(settledPackageRefs) {
+		// Usually a shared script library changing version while the pages
+		// that reach it re-render one by one. See settlePackageVersions
+		// (#327).
+		live, err := r.livePackageVersions(ctx)
+		if err != nil {
+			return fail(err)
+		}
+		var dropped []kdexv1alpha1.PackageReference
+		var waiting bool
+		settledPackageRefs, dropped, waiting = settlePackageVersions(settledPackageRefs, live)
+		if waiting {
+			log.Info("package versions are converging and no source declares any of them yet; waiting", "packageRefs", settledPackageRefs)
+			return transient.wait(packageConvergenceRequeueDelay), nil
+		}
+		if len(dropped) > 0 {
+			log.Info("package versions are converging; using the versions their sources declare now", "dropped", dropped)
+		}
+	}
+	uniquePackageRefs, err := packageRefsForIPR(internalHost.Namespace, settledPackageRefs)
 	if err != nil {
 		return fail(err)
 	}
@@ -1299,6 +1320,63 @@ func (r *KDexInternalHostReconciler) packagesPendingOutcome(
 		return &backend, lastImportMap, requeue
 	}
 	return nil, lastImportMap, requeue
+}
+
+// packageConvergenceRequeueDelay is how soon a host reconcile that found a
+// package at several versions, none of them declared by a live source yet,
+// tries again. See settlePackageVersions (#327).
+const packageConvergenceRequeueDelay = 2 * time.Second
+
+// livePackageVersions returns, by package name, the versions that the
+// package-declaring objects in the cache declare now: cluster and namespaced
+// script libraries and apps, the only sources of a page's or host's package
+// refs. It is read only when a package is referenced at two versions, to
+// tell a stale page handler from a real conflict (settlePackageVersions).
+func (r *KDexInternalHostReconciler) livePackageVersions(ctx context.Context) (map[string]map[string]bool, error) {
+	live := map[string]map[string]bool{}
+	add := func(ref *kdexv1alpha1.PackageReference) {
+		if ref == nil || ref.Name == "" {
+			return
+		}
+		if live[ref.Name] == nil {
+			live[ref.Name] = map[string]bool{}
+		}
+		live[ref.Name][ref.Version] = true
+	}
+
+	var clusterLibraries kdexv1alpha1.KDexClusterScriptLibraryList
+	if err := r.List(ctx, &clusterLibraries); err != nil {
+		return nil, fmt.Errorf("failed to list cluster script libraries: %w", err)
+	}
+	for i := range clusterLibraries.Items {
+		add(clusterLibraries.Items[i].Spec.PackageReference)
+	}
+
+	var libraries kdexv1alpha1.KDexScriptLibraryList
+	if err := r.List(ctx, &libraries); err != nil {
+		return nil, fmt.Errorf("failed to list script libraries: %w", err)
+	}
+	for i := range libraries.Items {
+		add(libraries.Items[i].Spec.PackageReference)
+	}
+
+	var clusterApps kdexv1alpha1.KDexClusterAppList
+	if err := r.List(ctx, &clusterApps); err != nil {
+		return nil, fmt.Errorf("failed to list cluster apps: %w", err)
+	}
+	for i := range clusterApps.Items {
+		add(&clusterApps.Items[i].Spec.PackageReference)
+	}
+
+	var apps kdexv1alpha1.KDexAppList
+	if err := r.List(ctx, &apps); err != nil {
+		return nil, fmt.Errorf("failed to list apps: %w", err)
+	}
+	for i := range apps.Items {
+		add(&apps.Items[i].Spec.PackageReference)
+	}
+
+	return live, nil
 }
 
 func (r *KDexInternalHostReconciler) createOrUpdatePackageReferences(

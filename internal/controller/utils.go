@@ -313,6 +313,90 @@ func packageRefsForIPR(hostNamespace string, refs []kdexv1alpha1.PackageReferenc
 	return out, nil
 }
 
+// settlePackageVersions decides each package that refs name at more than one
+// version by which of those versions a live source still declares. live maps
+// a package name to the versions the package-declaring objects (script
+// libraries and apps) declare now.
+//
+// A host's package refs come from two places read at different times: the
+// host's own and its theme's script library, read this reconcile, and each
+// page's handler, built when that page last reconciled. When a shared script
+// library moves to a new version, the pages that reach it re-render one at a
+// time, so for a moment the page store holds the old version on some pages
+// and the new one on others. On rsi-dev nexus moved kdex-default-script-library
+// from @kdex-tech/ui 1.2.18 to 1.4.0; every page reaches it through its
+// archetype, and the host reconcile failed 42 times in that window with
+// "referenced at two versions". See kdex-tech/host-manager#327.
+//
+// So, for a package at several versions:
+//   - a version no live source declares any more is stale: it is dropped
+//     (returned in dropped) while a live version remains. The page holding it
+//     re-renders, and its imports resolve through the host's importmap, which
+//     now carries the live version.
+//   - when two or more versions are live, two sources really do declare
+//     different versions; they are all kept, and packageRefsForIPR reports
+//     the conflict.
+//   - when none is live, the change is still in flight (the library moved
+//     again before the pages caught up): waiting is true and refs are
+//     returned as they are.
+//
+// A package at one version is never touched, whether a source declares it or
+// not.
+func settlePackageVersions(refs []kdexv1alpha1.PackageReference, live map[string]map[string]bool) (out, dropped []kdexv1alpha1.PackageReference, waiting bool) {
+	versions := map[string]map[string]bool{}
+	for _, ref := range refs {
+		if versions[ref.Name] == nil {
+			versions[ref.Name] = map[string]bool{}
+		}
+		versions[ref.Name][ref.Version] = true
+	}
+
+	settle := map[string]bool{}
+	for name, vs := range versions {
+		if len(vs) < 2 {
+			continue
+		}
+		liveCount := 0
+		for v := range vs {
+			if live[name][v] {
+				liveCount++
+			}
+		}
+		switch {
+		case liveCount == 0:
+			waiting = true
+		case liveCount < len(vs):
+			settle[name] = true
+		}
+	}
+	if waiting {
+		return refs, nil, true
+	}
+
+	out = make([]kdexv1alpha1.PackageReference, 0, len(refs))
+	for _, ref := range refs {
+		if settle[ref.Name] && !live[ref.Name][ref.Version] {
+			dropped = append(dropped, ref)
+			continue
+		}
+		out = append(out, ref)
+	}
+	return out, dropped, false
+}
+
+// hasPackageAtTwoVersions reports whether refs name one package at more than
+// one version.
+func hasPackageAtTwoVersions(refs []kdexv1alpha1.PackageReference) bool {
+	versions := map[string]string{}
+	for _, ref := range refs {
+		if v, seen := versions[ref.Name]; seen && v != ref.Version {
+			return true
+		}
+		versions[ref.Name] = ref.Version
+	}
+	return false
+}
+
 func UniquePackageRefs(packages []kdexv1alpha1.PackageReference) []kdexv1alpha1.PackageReference {
 	packageReferenceMap := map[string]kdexv1alpha1.PackageReference{}
 	for _, pkgRef := range packages {

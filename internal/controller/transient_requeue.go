@@ -32,6 +32,9 @@ const conflictRequeueDelay = time.Second
 // the reconcile's deferred status write writes nothing, so the object keeps
 // the status it had (Ready stays Ready) and the reconcile requeues soon.
 //
+// The transient states are an optimistic-lock conflict (onConflict) and a
+// convergence still in flight (wait).
+//
 // A 409 Conflict from creating, updating or patching an owned object is
 // ordinary concurrency (the informer cache had not yet seen the latest
 // resourceVersion) and a re-read fixes it. Reporting it as Degraded /
@@ -53,4 +56,11 @@ func (t *transientRequeue) onConflict(err error) (ctrl.Result, bool) {
 	}
 	t.keepStatus = true
 	return ctrl.Result{RequeueAfter: conflictRequeueDelay}, true
+}
+
+// wait marks the status kept and returns a requeue after d, for a reconcile
+// that found a state still converging rather than a fault.
+func (t *transientRequeue) wait(d time.Duration) ctrl.Result {
+	t.keepStatus = true
+	return ctrl.Result{RequeueAfter: d}
 }
