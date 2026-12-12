@@ -45,6 +45,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 	"kdex.dev/crds/configuration"
@@ -142,8 +143,17 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// hands the handler the status this reconcile settled on (#325).
 	hostSet := false
 
+	// transient: this reconcile ended on a transient state (a conflict
+	// writing an owned object), so the host keeps the status it had. See
+	// fail below and kdex-tech/host-manager#327.
+	var transient transientRequeue
+
 	// Defer status update
 	defer func() {
+		if transient.keepStatus {
+			log.V(2).Info("transient state; keeping the status as read", "res", res)
+			return
+		}
 		internalHost.Status.ObservedGeneration = internalHost.Generation
 		if hostSet {
 			r.HostHandler.SetStatus(&internalHost.Status)
@@ -191,6 +201,18 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		"Reconciling",
 	)
 
+	// fail ends the reconcile on err. An optimistic-lock conflict writing an
+	// owned object is not a fault: it requeues within a second and the host
+	// keeps its status. Anything else marks the host Degraded and is returned
+	// for controller-runtime to retry. See kdex-tech/host-manager#327.
+	fail := func(err error) (ctrl.Result, error) {
+		if res, ok := transient.onConflict(err); ok {
+			log.V(1).Info("conflict writing an owned object; requeueing", "after", res.RequeueAfter, "err", err.Error())
+			return res, nil
+		}
+		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+	}
+
 	backendRefs := []kdexv1alpha1.KDexObjectReference{}
 	defaultBackendServerImage := r.Configuration.BackendDefault.ServerImage
 	packageRefs := []kdexv1alpha1.PackageReference{}
@@ -205,7 +227,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	secrets, err := ResolveSecrets(ctx, r.Client, &internalHost.Status, internalHost.Namespace, internalHost.Spec.SecretSelector)
 	if err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return fail(err)
 	}
 
 	themeObj, shouldReturn, r1, err := ResolveKDexObjectReference(ctx, r.Client, &internalHost, &internalHost.Status.Conditions, internalHost.Spec.ThemeRef, r.RequeueDelay)
@@ -284,7 +306,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	var utilityPages kdexv1alpha1.KDexInternalUtilityPageList
 	if err := r.List(ctx, &utilityPages, client.InNamespace(r.ControllerNamespace), client.MatchingFields{internal.HOST_INDEX_KEY: r.FocalHost}); err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, fmt.Errorf("failed to list utility pages: %w", err))
+		return fail(fmt.Errorf("failed to list utility pages: %w", err))
 	}
 
 	for _, utilityPageType := range []kdexv1alpha1.KDexUtilityPageType{
@@ -332,7 +354,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	var bindings kdexv1alpha1.KDexPageList
 	if err := r.List(ctx, &bindings, client.InNamespace(r.ControllerNamespace), client.MatchingFields{internal.HOST_INDEX_KEY: r.FocalHost}); err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, fmt.Errorf("failed to list page bindings: %w", err))
+		return fail(fmt.Errorf("failed to list page bindings: %w", err))
 	}
 
 	pageHandlers := r.HostHandler.Pages.List()
@@ -348,7 +370,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 				pageHandler.Page.BasePath, r.ControllerNamespace, pageHandler.Name, "KDexPage",
 			)
 
-			return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+			return fail(err)
 		}
 		seenPaths[pageHandler.Page.BasePath] = true
 
@@ -359,7 +381,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 					pageHandler.Page.PatternPath, r.ControllerNamespace, pageHandler.Name, "KDexPage",
 				)
 
-				return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+				return fail(err)
 			}
 			seenPaths[pageHandler.Page.PatternPath] = true
 		}
@@ -372,7 +394,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	uniqueBackendRefs := UniqueBackendRefs(backendRefs)
 	uniquePackageRefs, err := packageRefsForIPR(internalHost.Namespace, UniquePackageRefs(packageRefs))
 	if err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return fail(err)
 	}
 	uniqueScriptDefs := UniqueScriptDefs(scriptDefs)
 
@@ -422,7 +444,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 				backend.IngressPath, ref.Namespace, ref.Name, ref.Kind,
 			)
 
-			return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+			return fail(err)
 		}
 		seenPaths[backend.IngressPath] = true
 
@@ -441,7 +463,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	var functions kdexv1alpha1.KDexFunctionList
 	if err := r.List(ctx, &functions, client.InNamespace(r.ControllerNamespace), client.MatchingFields{internal.HOST_INDEX_KEY: r.FocalHost}); err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, fmt.Errorf("failed to list functions: %w", err))
+		return fail(fmt.Errorf("failed to list functions: %w", err))
 	}
 
 	// Sort functions by CreationTimestamp ASC so the earliest-created
@@ -492,7 +514,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if r1.RequeueAfter > 0 {
 			return r1, err
 		}
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return fail(err)
 	}
 
 	// A soft requeue (shouldReturn=false but RequeueAfter set) means the
@@ -531,12 +553,12 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 		dep, err := r.createOrUpdateBackendDeployment(ctx, &internalHost, name, backend, secrets)
 		if err != nil {
-			return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+			return fail(err)
 		}
 
 		_, err = r.createOrUpdateBackendService(ctx, &internalHost, name, backend)
 		if err != nil {
-			return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+			return fail(err)
 		}
 
 		deployments = append(deployments, dep)
@@ -551,12 +573,12 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if internalHost.Spec.Routing.Strategy == kdexv1alpha1.HTTPRouteRoutingStrategy {
 		_, err = r.createOrUpdateHTTPRoute(ctx, &internalHost, requiredBackends)
 		if err != nil {
-			return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+			return fail(err)
 		}
 	} else {
 		_, err = r.createOrUpdateIngress(ctx, &internalHost, requiredBackends, secrets)
 		if err != nil {
-			return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+			return fail(err)
 		}
 	}
 
@@ -567,7 +589,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	apiTokenPrefix := resolveAPITokenPrefix(internalHost.Spec.Auth, r.Configuration)
 	apiTokenMaxTTL, err := resolveAPITokenMaxTTL(internalHost.Spec.Auth)
 	if err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return fail(err)
 	}
 
 	authConfigBuilder := auth.NewConfigBuilder().WithAuthClientLoader(
@@ -625,7 +647,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// unioned), so every mapper and the anonymous checker see one set.
 	authConfig, err := authConfigBuilder.Build(internalHost.Spec.EffectiveAuth())
 	if err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return fail(err)
 	}
 
 	authLookups := []auth.Lookup{
@@ -639,7 +661,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if httpLookupSecret != nil {
 		httpLookup, err := auth.NewHTTPLookup(*httpLookupSecret)
 		if err != nil {
-			return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+			return fail(err)
 		}
 		authLookups = append(authLookups, httpLookup)
 	}
@@ -658,17 +680,17 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		authLookups,
 	)
 	if err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return fail(err)
 	}
 
 	eventDispatcher, err := auth.NewEventDispatcherFromSecrets(internalHost.Name, secrets, logf.FromContext(ctx))
 	if err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return fail(err)
 	}
 
 	authExchanger, err := auth.NewExchanger(ctx, *authConfig, r.HostHandler.GetCacheManager(), rp, eventDispatcher)
 	if err != nil {
-		return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		return fail(err)
 	}
 
 	for _, dep := range deployments {
@@ -1324,18 +1346,9 @@ func (r *KDexInternalHostReconciler) createOrUpdatePackageReferences(
 		"error", err,
 	)
 
+	// The caller reports err (see fail in Reconcile): a conflict requeues, and
+	// anything else marks the host Degraded (#327).
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&internalHost.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileSuccess,
-			err.Error(),
-		)
-
 		return true, err
 	}
 
@@ -1468,18 +1481,8 @@ func (r *KDexInternalHostReconciler) createOrUpdateIngress(
 		},
 	)
 
+	// The caller reports err (see fail in Reconcile).
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&internalHost.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-
 		return controllerutil.OperationResultNone, err
 	}
 
@@ -1640,18 +1643,8 @@ func (r *KDexInternalHostReconciler) createOrUpdateHTTPRoute(
 		},
 	)
 
+	// The caller reports err (see fail in Reconcile).
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&internalHost.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-
 		return controllerutil.OperationResultNone, err
 	}
 
@@ -1701,11 +1694,14 @@ func (r *KDexInternalHostReconciler) createOrUpdateBackendDeployment(
 			reservedServiceAccountMessage("a backend", "backendDefault.deployment spec.template.spec.serviceAccountName", sa)))
 	}
 
-	_, err := ctrl.CreateOrUpdate(
-		ctx,
-		r.Client,
-		deployment,
-		func() error {
+	// A conflict means the informer cache had not yet seen the Deployment's
+	// latest resourceVersion: the Deployment controller writes it too, and on
+	// rsi-dev the packages Deployment's update conflicted while it rolled.
+	// Retry in place against a fresh read; a conflict that outlasts the
+	// retries is the caller's to requeue. See kdex-tech/host-manager#327.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deployment = &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: internalHost.Namespace}}
+		_, err := ctrl.CreateOrUpdate(ctx, r.Client, deployment, func() error {
 			// Object-level annotations + labels: set from host on first create only.
 			// These are owner-side metadata; chart template changes don't carry them.
 			if deployment.CreationTimestamp.IsZero() {
@@ -1832,21 +1828,12 @@ func (r *KDexInternalHostReconciler) createOrUpdateBackendDeployment(
 			deployment.Spec.Template.Spec.Containers[0].VolumeMounts = volumeMounts
 
 			return ctrl.SetControllerReference(internalHost, deployment, r.Scheme)
-		},
-	)
+		})
+		return err
+	})
 
+	// The caller reports err (see fail in Reconcile).
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&internalHost.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-
 		return nil, err
 	}
 
@@ -1896,18 +1883,8 @@ func (r *KDexInternalHostReconciler) createOrUpdateBackendService(
 		},
 	)
 
+	// The caller reports err (see fail in Reconcile).
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&internalHost.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-
 		return controllerutil.OperationResultNone, err
 	}
 

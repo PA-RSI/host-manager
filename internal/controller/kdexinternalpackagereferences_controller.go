@@ -91,8 +91,17 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 	// conditional on an actual change.
 	observedStatus := ipr.Status.DeepCopy()
 
+	// transient: this reconcile hit a conflict writing an owned object, so
+	// the IPR keeps the status it had. See fail below and
+	// kdex-tech/host-manager#327.
+	var transient transientRequeue
+
 	// Defer status update
 	defer func() {
+		if transient.keepStatus {
+			log.V(2).Info("transient state; keeping the status as read", "res", res)
+			return
+		}
 		ipr.Status.ObservedGeneration = ipr.Generation
 		logDegradedTransition(log, observedStatus.Conditions, ipr.Status.Conditions)
 
@@ -129,13 +138,15 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 		"Reconciling",
 	)
 
-	internalHost, shouldReturn, r1, err := ResolveHost(ctx, r.Client, &ipr, &ipr.Status.Conditions, &ipr.Spec.HostRef, r.RequeueDelay, false)
-	if shouldReturn {
-		return r1, err
-	}
-
-	secrets, err := ResolveSecrets(ctx, r.Client, &ipr.Status, internalHost.Namespace, internalHost.Spec.SecretSelector)
-	if err != nil {
+	// fail ends the reconcile on err. An optimistic-lock conflict writing an
+	// owned object (the Job's ConfigMap or Secret) requeues within a second
+	// and keeps the status; anything else marks the IPR Degraded and is
+	// returned for controller-runtime to retry. See #327.
+	fail := func(err error) (ctrl.Result, error) {
+		if res, ok := transient.onConflict(err); ok {
+			log.V(1).Info("conflict writing an owned object; requeueing", "after", res.RequeueAfter, "err", err.Error())
+			return res, nil
+		}
 		kdexv1alpha1.SetConditions(
 			&ipr.Status.Conditions,
 			kdexv1alpha1.ConditionStatuses{
@@ -146,8 +157,17 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 			kdexv1alpha1.ConditionReasonReconcileError,
 			err.Error(),
 		)
-
 		return ctrl.Result{}, err
+	}
+
+	internalHost, shouldReturn, r1, err := ResolveHost(ctx, r.Client, &ipr, &ipr.Status.Conditions, &ipr.Spec.HostRef, r.RequeueDelay, false)
+	if shouldReturn {
+		return r1, err
+	}
+
+	secrets, err := ResolveSecrets(ctx, r.Client, &ipr.Status, internalHost.Namespace, internalHost.Spec.SecretSelector)
+	if err != nil {
+		return fail(err)
 	}
 
 	imagePullSecrets := secrets.Filter(
@@ -169,18 +189,7 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 
 	configMapOp, configMap, err := r.createOrUpdateJobConfigMap(ctx, &ipr)
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&ipr.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-
-		return ctrl.Result{}, err
+		return fail(err)
 	}
 
 	// registries is optional, so read it through the accessor and keep the
@@ -193,18 +202,7 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 
 	secretOp, secret, err := r.createOrUpdateJobSecret(ctx, &ipr, npmRegistry, secrets)
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&ipr.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-
-		return ctrl.Result{}, err
+		return fail(err)
 	}
 
 	log.V(2).Info(
@@ -230,17 +228,7 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 
 	job, err := packRef.GetOrCreatePackRefJob(ctx, &ipr)
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&ipr.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-		return ctrl.Result{}, err
+		return fail(err)
 	}
 
 	// A nil Job means the image for the current generation is already built and

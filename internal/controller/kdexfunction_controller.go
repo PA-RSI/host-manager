@@ -114,6 +114,10 @@ type handlerContext struct {
 	imagePullSecrets       []corev1.Secret
 	req                    ctrl.Request
 	serviceAccount         string
+	// transient is the reconcile's transientRequeue: a handler that hits a
+	// conflict writing an owned object sets it so the function keeps its
+	// status (#327). See failOwnedWrite.
+	transient *transientRequeue
 }
 
 //nolint:gocyclo
@@ -153,8 +157,16 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// condition every pass.)
 	observedStatus := function.Status.DeepCopy()
 
+	// transient: a handler hit a conflict writing an owned object, so the
+	// function keeps the status it had. See failOwnedWrite (#327).
+	transient := &transientRequeue{}
+
 	// Defer status update
 	defer func() {
+		if transient.keepStatus {
+			log.V(2).Info("transient state; keeping the status as read", "res", res)
+			return
+		}
 		function.Status.ObservedGeneration = function.Generation
 		logDegradedTransition(log, observedStatus.Conditions, function.Status.Conditions)
 
@@ -275,6 +287,7 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		req:                    req,
 		serviceAccount:         os.Getenv("KUBERNETES_SERVICE_ACCOUNT"),
 		deployerServiceAccount: os.Getenv("FUNCTION_DEPLOYER_SERVICE_ACCOUNT"),
+		transient:              transient,
 	}
 
 	// Pick up asynchronous builder updates (e.g. from KPack git polling)
@@ -1528,6 +1541,34 @@ func (r *KDexFunctionReconciler) handleSourceAvailable(hc handlerContext) (ctrl.
 	return ctrl.Result{}, nil
 }
 
+// failOwnedWrite ends a handler on err from writing an owned object (the
+// deployer Job, the host's observer CronJob). An optimistic-lock conflict is
+// ordinary concurrency: it requeues within a second, is not returned as an
+// error, and the function keeps its status. Anything else marks the function
+// Degraded and is returned. See transientRequeue and
+// kdex-tech/host-manager#327.
+func (r *KDexFunctionReconciler) failOwnedWrite(hc handlerContext, err error) (ctrl.Result, error) {
+	transient := hc.transient
+	if transient == nil {
+		transient = &transientRequeue{}
+	}
+	if res, ok := transient.onConflict(err); ok {
+		logf.FromContext(hc.ctx).V(1).Info("conflict writing an owned object; requeueing", "after", res.RequeueAfter, "err", err.Error())
+		return res, nil
+	}
+	kdexv1alpha1.SetConditions(
+		&hc.function.Status.Conditions,
+		kdexv1alpha1.ConditionStatuses{
+			Degraded:    metav1.ConditionTrue,
+			Progressing: metav1.ConditionFalse,
+			Ready:       metav1.ConditionFalse,
+		},
+		kdexv1alpha1.ConditionReasonReconcileError,
+		err.Error(),
+	)
+	return ctrl.Result{}, err
+}
+
 // refuseReservedServiceAccount marks the function Degraded, and returns an
 // error, when sa is a reserved ServiceAccount (see reservedServiceAccount).
 // Those accounts hold rights a function must never inherit, and Kubernetes
@@ -1626,17 +1667,7 @@ func (r *KDexFunctionReconciler) handleExecutableAvailable(hc handlerContext) (c
 
 	job, err := deployer.Deploy(hc.ctx, hc.function)
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&hc.function.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-		return ctrl.Result{}, err
+		return r.failOwnedWrite(hc, err)
 	}
 
 	// Harvest only from the Succeeded pod; a mid-retry Job (Failed>0 under
@@ -1727,17 +1758,7 @@ func (r *KDexFunctionReconciler) handleFunctionDeployed(hc handlerContext) (ctrl
 
 	_, err := deployer.Observe(hc.ctx, hc.function)
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&hc.function.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse,
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-		return ctrl.Result{}, err
+		return r.failOwnedWrite(hc, err)
 	}
 
 	hc.function.Status.State = kdexv1alpha1.KDexFunctionStateReady
@@ -1789,17 +1810,7 @@ func (r *KDexFunctionReconciler) handleReady(hc handlerContext) (ctrl.Result, er
 
 	_, err := deployer.Observe(hc.ctx, hc.function)
 	if err != nil {
-		kdexv1alpha1.SetConditions(
-			&hc.function.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionTrue,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionFalse, // Keep ready state ?
-			},
-			kdexv1alpha1.ConditionReasonReconcileError,
-			err.Error(),
-		)
-		return ctrl.Result{}, err
+		return r.failOwnedWrite(hc, err)
 	}
 
 	// Finished deployer Jobs other than the current one are obsolete: they
