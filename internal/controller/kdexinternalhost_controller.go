@@ -52,7 +52,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -1077,11 +1076,9 @@ func (r *KDexInternalHostReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 			})).
 		WithEventFilter(enabledFilter).
-		WithOptions(
-			controller.TypedOptions[reconcile.Request]{
-				LogConstructor: LogConstructor("kdexinternalhost", mgr),
-			},
-		).
+		// The capped backoff keeps a serving host from waiting minutes to
+		// recover from a transient error (#327).
+		WithOptions(hostControllerOptions("kdexinternalhost", mgr)).
 		Named("kdexinternalhost").
 		Complete(r)
 }

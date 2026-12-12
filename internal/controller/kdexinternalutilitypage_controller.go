@@ -31,10 +31,8 @@ import (
 	"kdex.dev/crds/configuration"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const UTILITY_PAGE_FINALIZER = "kdex-tech/kdex-host-utility-page-finalizer"
@@ -464,11 +462,7 @@ func (r *KDexInternalUtilityPageReconciler) SetupWithManager(mgr ctrl.Manager) e
 		Watches(
 			&kdexv1alpha1.KDexClusterScriptLibrary{},
 			MakeHandlerByReferencePath(r.Client, r.Scheme, &kdexv1alpha1.KDexInternalUtilityPage{}, &kdexv1alpha1.KDexInternalUtilityPageList{}, "{.Spec.ScriptLibraryRef}")).
-		WithOptions(
-			controller.TypedOptions[reconcile.Request]{
-				LogConstructor: LogConstructor("kdexinternalutilitypage", mgr),
-			},
-		).
+		WithOptions(hostControllerOptions("kdexinternalutilitypage", mgr)).
 		Named("kdexinternalutilitypage").
 		Complete(r)
 }

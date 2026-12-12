@@ -29,12 +29,10 @@ import (
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // KDexInternalTranslationReconciler reconciles a KDexInternalTranslation object
@@ -191,11 +189,7 @@ func (r *KDexInternalTranslationReconciler) SetupWithManager(mgr ctrl.Manager) e
 		Watches(
 			&kdexv1alpha1.KDexInternalHost{},
 			MakeHandlerByReferencePath(r.Client, r.Scheme, &kdexv1alpha1.KDexInternalTranslation{}, &kdexv1alpha1.KDexInternalTranslationList{}, "{.Spec.HostRef}")).
-		WithOptions(
-			controller.TypedOptions[reconcile.Request]{
-				LogConstructor: LogConstructor("kdexinternaltranslation", mgr),
-			},
-		).
+		WithOptions(hostControllerOptions("kdexinternaltranslation", mgr)).
 		Named("kdexinternaltranslation").
 		Complete(r)
 }
