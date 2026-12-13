@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 	"github.com/golang-jwt/jwt/v5"
@@ -752,15 +754,34 @@ func NewLDAPLookup(secret corev1.Secret) *ldapLookup {
 	}
 }
 
+// ldapDialTimeout bounds the TCP connect; ldapRequestTimeout bounds every bind
+// and search that follows it.
+//
+// Both are needed, and the second is the one that was missing. go-ldap's
+// DialURL with no options applies a 60s timeout to the DIAL and leaves
+// requestTimeout at zero, and it arms its timer only when that is non-zero --
+// so a Bind or a Search against a server that accepts TCP and then stalls
+// never returns at all. The goroutine and its socket are then held for the
+// lifetime of the process, and every retry by the caller adds another, so a
+// single unresponsive directory server exhausts one or the other.
+//
+// Variables rather than constants so a test can shrink them; nothing else
+// writes them.
+var (
+	ldapDialTimeout    = 5 * time.Second
+	ldapRequestTimeout = 10 * time.Second
+)
+
 func (ll *ldapLookup) FindInternal(subject string, password string) (bool, jwt.MapClaims, error) {
 	// 1. Dial on every auth request (or use a pool)
-	l, err := ldap.DialURL(ll.addr)
+	l, err := ldap.DialURL(ll.addr, ldap.DialWithDialer(&net.Dialer{Timeout: ldapDialTimeout}))
 	if err != nil {
 		// The server is unreachable: we learned nothing about the credential.
 		// Unmarked, this reached the token endpoint as 400 invalid_grant and
 		// told the client its credential was dead during OUR outage (#171).
 		return false, nil, fmt.Errorf("%w: ldapLookup: connection error: %w", ErrLookupUnavailable, err)
 	}
+	l.SetTimeout(ldapRequestTimeout)
 	defer func() {
 		if err := l.Close(); err != nil {
 			fmt.Printf("connection error: %v\n", err)
